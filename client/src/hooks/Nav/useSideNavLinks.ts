@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
+import { useRecoilState } from 'recoil';
 import { Blocks, MCPIcon, AttachmentIcon } from '@librechat/client';
-import { Database, Bookmark, Settings2, ArrowRightToLine, MessageSquareQuote } from 'lucide-react';
 import {
   Permissions,
   EModelEndpoint,
@@ -9,6 +9,14 @@ import {
   isAgentsEndpoint,
   isAssistantsEndpoint,
 } from 'librechat-data-provider';
+import {
+  Database,
+  Search,
+  Bookmark,
+  Settings2,
+  ArrowRightToLine,
+  MessageSquareQuote,
+} from 'lucide-react';
 import type { TInterfaceConfig, TEndpointsConfig } from 'librechat-data-provider';
 import MCPBuilderPanel from '~/components/SidePanel/MCPBuilder/MCPBuilderPanel';
 import type { NavLink } from '~/common';
@@ -17,9 +25,11 @@ import BookmarkPanel from '~/components/SidePanel/Bookmarks/BookmarkPanel';
 import PanelSwitch from '~/components/SidePanel/Builder/PanelSwitch';
 import PromptsAccordion from '~/components/Prompts/PromptsAccordion';
 import Parameters from '~/components/SidePanel/Parameters/Panel';
+import RAGPanel from '~/components/SidePanel/RAG/Panel';
 import { MemoryPanel } from '~/components/SidePanel/Memories';
 import FilesPanel from '~/components/SidePanel/Files/Panel';
 import { useHasAccess, useMCPServerManager } from '~/hooks';
+import store from '~/store';
 
 export default function useSideNavLinks({
   hidePanel,
@@ -36,6 +46,7 @@ export default function useSideNavLinks({
   interfaceConfig: Partial<TInterfaceConfig>;
   endpointsConfig: TEndpointsConfig;
 }) {
+  const [ragEnabled, setRagEnabled] = useRecoilState(store.ragEnabled);
   const hasAccessToPrompts = useHasAccess({
     permissionType: PermissionTypes.PROMPTS,
     permission: Permissions.USE,
@@ -67,6 +78,10 @@ export default function useSideNavLinks({
   const hasAccessToCreateMCP = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
     permission: Permissions.CREATE,
+  });
+  const hasAccessToFileSearch = useHasAccess({
+    permissionType: PermissionTypes.FILE_SEARCH,
+    permission: Permissions.USE,
   });
   const { availableMCPServers } = useMCPServerManager();
 
@@ -141,6 +156,21 @@ export default function useSideNavLinks({
       });
     }
 
+    if (hasAccessToFileSearch) {
+      links.push({
+        title: 'com_sidepanel_rag',
+        label: '',
+        icon: Search,
+        id: 'rag',
+        Component: RAGPanel,
+        toggle: {
+          checked: ragEnabled,
+          onCheckedChange: setRagEnabled,
+          ariaLabel: 'com_sidepanel_rag_toggle',
+        },
+      });
+    }
+
     links.push({
       title: 'com_sidepanel_attach_files',
       label: '',
@@ -193,9 +223,12 @@ export default function useSideNavLinks({
     interfaceConfig.parameters,
     endpointType,
     hasAccessToBookmarks,
+    hasAccessToFileSearch,
     availableMCPServers,
     hasAccessToUseMCPSettings,
     hasAccessToCreateMCP,
+    ragEnabled,
+    setRagEnabled,
     hidePanel,
   ]);
 

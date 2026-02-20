@@ -70,6 +70,9 @@ export default function useChatFunctions({
   const setFilesToDelete = useSetFilesToDelete();
   const getEphemeralAgent = useGetEphemeralAgent();
   const isTemporary = useRecoilValue(store.isTemporary);
+  const ragEnabled = useRecoilValue(store.ragEnabled);
+  const ragTopK = useRecoilValue(store.ragTopK);
+  const ragFilter = useRecoilValue(store.ragFilter);
   const { getExpiry } = useUserKey(immutableConversation?.endpoint ?? '');
   const setIsSubmitting = useSetRecoilState(store.isSubmittingFamily(index));
   const setShowStopButton = useSetRecoilState(store.showStopButtonByIndex(index));
@@ -311,6 +314,20 @@ export default function useChatFunctions({
     }
 
     logger.log('message_state', initialResponse);
+    const rag: TSubmission['rag'] = {
+      enabled: ragEnabled === true,
+      k: Number.isFinite(ragTopK) && ragTopK > 0 ? Math.trunc(ragTopK) : 5,
+      filter: typeof ragFilter === 'string' ? ragFilter.trim() : '',
+    };
+
+    const effectiveEphemeralAgent =
+      ragEnabled === true
+        ? {
+            ...(ephemeralAgent ?? {}),
+            file_search: true,
+          }
+        : ephemeralAgent;
+
     const submission: TSubmission = {
       conversation: {
         ...conversation,
@@ -328,7 +345,8 @@ export default function useChatFunctions({
       isRegenerate,
       initialResponse,
       isTemporary,
-      ephemeralAgent,
+      ephemeralAgent: effectiveEphemeralAgent,
+      rag,
       editedContent,
       addedConvo,
     };

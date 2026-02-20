@@ -719,10 +719,15 @@ async function loadToolDefinitionsWrapper({ req, res, agent, streamId = null, to
 
   if (hasFileSearch && tool_resources) {
     try {
+      const requestFileIds = (req.body?.files ?? [])
+        .map((file) => file?.file_id)
+        .filter((fileId) => typeof fileId === 'string');
       const { toolContext } = await primeSearchFiles({
         req,
         tool_resources,
         agentId: agent.id,
+        rag: req.body?.rag,
+        requestFileIds,
       });
       if (toolContext) {
         toolContextMap[Tools.file_search] = toolContext;

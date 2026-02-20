@@ -31,7 +31,7 @@ describe('fileSearch.js - tuple return validation', () => {
   });
 
   describe('error cases should return tuple with undefined as second value', () => {
-    it('should return tuple when no files provided', async () => {
+    it('should return tuple when no files provided and global RAG is disabled', async () => {
       const fileSearchTool = await createFileSearchTool({
         userId: 'user1',
         files: [],
@@ -43,6 +43,38 @@ describe('fileSearch.js - tuple return validation', () => {
       expect(result).toHaveLength(2);
       expect(result[0]).toBe('No files to search. Instruct the user to add files for the search.');
       expect(result[1]).toBeUndefined();
+    });
+
+    it('should return tuple when /query_global fails with global RAG enabled', async () => {
+      generateShortLivedToken.mockReturnValue('mock-jwt-token');
+      axios.post.mockRejectedValue(new Error('Global API Error'));
+
+      const fileSearchTool = await createFileSearchTool({
+        userId: 'user1',
+        files: [],
+        rag: {
+          enabled: true,
+          k: 9,
+          filter: 'invoice',
+        },
+      });
+
+      const result = await fileSearchTool.func({ query: 'test query' });
+
+      expect(Array.isArray(result)).toBe(true);
+      expect(result).toHaveLength(2);
+      expect(result[0]).toBe('No results found or errors occurred while searching the files.');
+      expect(result[1]).toBeUndefined();
+      expect(axios.post).toHaveBeenCalledWith(
+        'http://localhost:8000/query_global',
+        {
+          query: 'test query',
+          entity_id: 'user1',
+          k: 9,
+          filter: 'invoice',
+        },
+        expect.any(Object),
+      );
     });
 
     it('should return tuple when JWT token generation fails', async () => {
@@ -80,6 +112,96 @@ describe('fileSearch.js - tuple return validation', () => {
   });
 
   describe('success cases should return tuple with artifact object', () => {
+    it('should call /query_global when global RAG is enabled with no explicit attachments', async () => {
+      generateShortLivedToken.mockReturnValue('mock-jwt-token');
+
+      const mockApiResponse = {
+        data: [
+          [
+            {
+              page_content: 'Global search content',
+              metadata: { source: '/path/to/global.pdf', page: 2, file_id: 'global-file-1' },
+            },
+            0.1,
+          ],
+        ],
+      };
+
+      axios.post.mockResolvedValue(mockApiResponse);
+
+      const fileSearchTool = await createFileSearchTool({
+        userId: 'user1',
+        files: [{ file_id: 'agent-file-1', filename: 'agent.pdf', explicitAttachment: false }],
+        rag: {
+          enabled: true,
+          k: 7,
+          filter: 'contracts',
+        },
+      });
+
+      const result = await fileSearchTool.func({ query: 'test query' });
+      const [formattedString, artifact] = result;
+
+      expect(axios.post).toHaveBeenCalledWith(
+        'http://localhost:8000/query_global',
+        {
+          query: 'test query',
+          entity_id: 'user1',
+          k: 7,
+          filter: 'contracts',
+        },
+        expect.any(Object),
+      );
+      expect(axios.post).toHaveBeenCalledTimes(1);
+      expect(formattedString).toContain('File: global.pdf');
+      expect(artifact.file_search.sources[0].fileId).toBe('global-file-1');
+    });
+
+    it('should keep legacy /query behavior when explicit attachments are present', async () => {
+      generateShortLivedToken.mockReturnValue('mock-jwt-token');
+
+      const mockApiResponse = {
+        data: [
+          [
+            {
+              page_content: 'Attachment content',
+              metadata: { source: '/path/to/attached.pdf', page: 1 },
+            },
+            0.25,
+          ],
+        ],
+      };
+
+      axios.post.mockResolvedValue(mockApiResponse);
+
+      const fileSearchTool = await createFileSearchTool({
+        userId: 'user1',
+        files: [{ file_id: 'file-1', filename: 'attached.pdf', explicitAttachment: true }],
+        rag: {
+          enabled: true,
+          k: 9,
+          filter: 'ignored',
+        },
+      });
+
+      await fileSearchTool.func({ query: 'test query' });
+
+      expect(axios.post).toHaveBeenCalledWith(
+        'http://localhost:8000/query',
+        {
+          file_id: 'file-1',
+          query: 'test query',
+          k: 5,
+        },
+        expect.any(Object),
+      );
+      expect(axios.post).not.toHaveBeenCalledWith(
+        'http://localhost:8000/query_global',
+        expect.any(Object),
+        expect.any(Object),
+      );
+    });
+
     it('should return tuple with formatted results and sources artifact', async () => {
       generateShortLivedToken.mockReturnValue('mock-jwt-token');
 

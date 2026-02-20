@@ -13,6 +13,7 @@ export default function createPayload(submission: t.TSubmission) {
     conversation,
     editedContent,
     ephemeralAgent,
+    rag,
     endpointOption,
   } = submission;
   const { conversationId } = s.tConvoUpdateSchema.parse(conversation);
@@ -40,6 +41,7 @@ export default function createPayload(submission: t.TSubmission) {
     conversationId,
     isContinued: !!(isEdited && isContinued),
     ephemeralAgent: s.isAssistantsEndpoint(endpoint) ? undefined : ephemeralAgent,
+    rag,
   };
 
   return { server, payload };

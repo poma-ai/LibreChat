@@ -5,6 +5,7 @@ import {
   TooltipAnchor,
   Accordion,
   Button,
+  Switch,
 } from '@librechat/client';
 import type { NavLink, NavProps } from '~/common';
 import { ActivePanelProvider, useActivePanel } from '~/Providers';
@@ -62,32 +63,49 @@ function NavContent({ links, isCollapsed, resize }: Omit<NavProps, 'defaultActiv
                     >
                       <AccordionItem value={link.id} className="w-full border-none">
                         <AccordionPrimitive.Header asChild>
-                          <AccordionPrimitive.Trigger asChild>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="w-full justify-start bg-transparent text-text-secondary data-[state=open]:bg-surface-secondary data-[state=open]:text-text-primary"
-                              onClick={(e) => {
-                                if (link.onClick) {
-                                  link.onClick(e);
-                                  setActive('');
-                                }
-                              }}
-                            >
-                              <link.icon className="mr-2 h-4 w-4" aria-hidden="true" />
-                              {localize(link.title)}
-                              {link.label != null && link.label && (
-                                <span
-                                  className={cn(
-                                    'ml-auto opacity-100 transition-all duration-300 ease-in-out',
-                                    variant === 'default' ? 'text-text-primary' : '',
-                                  )}
-                                >
-                                  {link.label}
-                                </span>
-                              )}
-                            </Button>
-                          </AccordionPrimitive.Trigger>
+                          <div className="flex w-full items-center gap-2">
+                            <AccordionPrimitive.Trigger asChild>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="w-full flex-1 justify-start bg-transparent text-text-secondary data-[state=open]:bg-surface-secondary data-[state=open]:text-text-primary"
+                                onClick={(e) => {
+                                  if (link.onClick) {
+                                    link.onClick(e);
+                                    setActive('');
+                                  }
+                                }}
+                              >
+                                <link.icon className="mr-2 h-4 w-4" aria-hidden="true" />
+                                {localize(link.title)}
+                                {link.label != null && link.label && (
+                                  <span
+                                    className={cn(
+                                      'ml-auto opacity-100 transition-all duration-300 ease-in-out',
+                                      variant === 'default' ? 'text-text-primary' : '',
+                                    )}
+                                  >
+                                    {link.label}
+                                  </span>
+                                )}
+                              </Button>
+                            </AccordionPrimitive.Trigger>
+                            {link.toggle && (
+                              <div
+                                className="flex h-full items-center px-1"
+                                onClick={(event) => event.stopPropagation()}
+                                onPointerDown={(event) => event.stopPropagation()}
+                                onKeyDown={(event) => event.stopPropagation()}
+                              >
+                                <Switch
+                                  checked={link.toggle.checked}
+                                  onCheckedChange={link.toggle.onCheckedChange}
+                                  aria-label={localize(link.toggle.ariaLabel)}
+                                  disabled={link.toggle.disabled}
+                                />
+                              </div>
+                            )}
+                          </div>
                         </AccordionPrimitive.Header>
 
                         <AccordionContent className="bg-token-sidebar-surface-primary w-full text-text-primary">

@@ -127,6 +127,12 @@ export type NavLink = {
   label?: string;
   icon: LucideIcon | React.FC;
   Component?: React.ComponentType;
+  toggle?: {
+    checked: boolean;
+    onCheckedChange: (checked: boolean) => void;
+    ariaLabel: TranslationKeys;
+    disabled?: boolean;
+  };
   onClick?: (e?: React.MouseEvent) => void;
   variant?: 'default' | 'ghost';
   id: string;

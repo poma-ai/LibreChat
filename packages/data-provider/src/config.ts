@@ -1810,6 +1810,12 @@ export enum LocalStorageKeys {
   ENABLE_USER_MSG_MARKDOWN = 'enableUserMsgMarkdown',
   /** Key for displaying analysis tool code input */
   SHOW_ANALYSIS_CODE = 'showAnalysisCode',
+  /** Global RAG toggle state */
+  RAG_ENABLED = 'ragEnabled',
+  /** Global RAG top-k setting */
+  RAG_TOP_K = 'ragTopK',
+  /** Global RAG filter setting */
+  RAG_FILTER = 'ragFilter',
   /** Last selected MCP values per conversation ID */
   LAST_MCP_ = 'LAST_MCP_',
   /** Last checked toggle for Code Interpreter API per conversation ID */

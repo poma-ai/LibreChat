@@ -472,6 +472,9 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
   const { agent_id, tool_resource, file_id, temp_file_id = null } = metadata;
 
   let messageAttachment = !!metadata.message_file;
+  const isGlobalRagUpload =
+    tool_resource === EToolResources.file_search &&
+    (metadata.rag_global === true || metadata.rag_global === 'true');
 
   if (agent_id && !tool_resource && !messageAttachment) {
     throw new Error('No tool resource provided for agent file upload');
@@ -487,7 +490,12 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
 
   const isImage = file.mimetype.startsWith('image');
   let fileInfoMetadata;
-  const entity_id = messageAttachment === true ? undefined : agent_id;
+  let entity_id;
+  if (isGlobalRagUpload) {
+    entity_id = req.user.id;
+  } else if (!messageAttachment) {
+    entity_id = agent_id;
+  }
   const basePath = mime.getType(file.originalname)?.startsWith('image') ? 'images' : 'uploads';
   if (tool_resource === EToolResources.execute_code) {
     const isCodeEnabled = await checkCapability(req, AgentCapabilities.execute_code);

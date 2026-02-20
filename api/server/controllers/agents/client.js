@@ -34,6 +34,7 @@ const {
 } = require('@librechat/agents');
 const {
   Constants,
+  Tools,
   Permissions,
   VisionModes,
   ContentTypes,
@@ -46,6 +47,11 @@ const {
 const { spendTokens, spendStructuredTokens } = require('~/models/spendTokens');
 const { encodeAndFormat } = require('~/server/services/Files/images/encode');
 const { createContextHandlers } = require('~/app/clients/prompts');
+const {
+  createFileSearchTool,
+  primeFiles: primeSearchFiles,
+  sanitizeRagOptions,
+} = require('~/app/clients/tools/util/fileSearch');
 const { getConvoFiles } = require('~/models/Conversation');
 const BaseClient = require('~/app/clients/BaseClient');
 const { getRoleByName } = require('~/models/Role');
@@ -118,6 +124,100 @@ class AgentClient extends BaseClient {
    * @param {MongoFile[]} attachments
    */
   checkVisionRequest() {}
+
+  /**
+   * Executes file_search deterministically when global RAG is enabled.
+   * This bypasses model tool-call discretion and makes RAG toggle the only trigger.
+   *
+   * @param {Array<TMessage>} orderedMessages
+   * @returns {Promise<string | undefined>}
+   */
+  async getMandatoryRagContext(orderedMessages) {
+    const rag = sanitizeRagOptions(this.options.req?.body?.rag);
+    if (!rag.enabled) {
+      return;
+    }
+
+    const latestMessage = orderedMessages[orderedMessages.length - 1];
+    const query = typeof latestMessage?.text === 'string' ? latestMessage.text.trim() : '';
+    if (!query) {
+      return;
+    }
+
+    const hasFileSearchTool = (this.options.agent?.tools ?? []).some((tool) =>
+      typeof tool === 'string' ? tool === Tools.file_search : tool?.name === Tools.file_search,
+    );
+    if (!hasFileSearchTool) {
+      logger.debug(
+        '[AgentClient#getMandatoryRagContext] RAG is enabled but file_search is not available on agent tools',
+      );
+      return;
+    }
+
+    const requestFileIds = (this.options.req?.body?.files ?? [])
+      .map((file) => file?.file_id)
+      .filter((fileId) => typeof fileId === 'string');
+
+    try {
+      const { files } = await primeSearchFiles({
+        req: this.options.req,
+        tool_resources: this.options.agent?.tool_resources,
+        agentId: this.options.agent?.id,
+        rag,
+        requestFileIds,
+      });
+
+      /** @type {boolean} */
+      let fileCitations = false;
+      if (this.options.req?.user != null) {
+        try {
+          fileCitations = await checkAccess({
+            user: this.options.req.user,
+            permissionType: PermissionTypes.FILE_CITATIONS,
+            permissions: [Permissions.USE],
+            getRoleByName,
+          });
+        } catch (error) {
+          logger.error(
+            '[AgentClient#getMandatoryRagContext] FILE_CITATIONS permission check failed:',
+            error,
+          );
+        }
+      }
+
+      const fileSearchTool = await createFileSearchTool({
+        userId: this.options.req.user.id,
+        files,
+        entity_id: this.options.agent?.id,
+        rag,
+        fileCitations,
+      });
+
+      const [searchContent] = await fileSearchTool.invoke({ query });
+      if (typeof searchContent !== 'string') {
+        return;
+      }
+
+      const normalized = searchContent.trim();
+      if (
+        !normalized ||
+        normalized.startsWith('No files to search.') ||
+        normalized.startsWith('No content found in the files.') ||
+        normalized.startsWith('No results found or errors occurred while searching the files.')
+      ) {
+        return;
+      }
+
+      logger.debug(
+        '[AgentClient#getMandatoryRagContext] Injecting mandatory RAG search context for current turn',
+      );
+      return `# Mandatory RAG Search Results\n${normalized}`;
+    } catch (error) {
+      logger.error('[AgentClient#getMandatoryRagContext] Failed to execute mandatory RAG search', {
+        error,
+      });
+    }
+  }
 
   getSaveOptions() {
     let runOptions = {};
@@ -300,6 +400,11 @@ class AgentClient extends BaseClient {
     const latestMessage = orderedMessages[orderedMessages.length - 1];
     if (latestMessage?.fileContext) {
       sharedRunContextParts.push(latestMessage.fileContext);
+    }
+
+    const mandatoryRagContext = await this.getMandatoryRagContext(orderedMessages);
+    if (mandatoryRagContext) {
+      sharedRunContextParts.push(mandatoryRagContext);
     }
 
     /** Augmented prompt from RAG/context handlers */

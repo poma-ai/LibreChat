@@ -1,6 +1,13 @@
 const { Providers } = require('@librechat/agents');
 const { Constants, EModelEndpoint } = require('librechat-data-provider');
 const AgentClient = require('./client');
+const mockPrimeSearchFiles = jest.fn();
+const mockCreateFileSearchTool = jest.fn();
+const mockSanitizeRagOptions = jest.fn(() => ({
+  enabled: false,
+  k: 5,
+  filter: '',
+}));
 
 jest.mock('@librechat/agents', () => ({
   ...jest.requireActual('@librechat/agents'),
@@ -25,6 +32,12 @@ jest.mock('~/models/Role', () => ({
   getRoleByName: jest.fn(),
 }));
 
+jest.mock('~/app/clients/tools/util/fileSearch', () => ({
+  createFileSearchTool: (...args) => mockCreateFileSearchTool(...args),
+  primeFiles: (...args) => mockPrimeSearchFiles(...args),
+  sanitizeRagOptions: (...args) => mockSanitizeRagOptions(...args),
+}));
+
 // Mock getMCPManager
 const mockFormatInstructions = jest.fn();
 jest.mock('~/config', () => ({
@@ -32,6 +45,105 @@ jest.mock('~/config', () => ({
     formatInstructionsForContext: mockFormatInstructions,
   })),
 }));
+
+describe('AgentClient - getMandatoryRagContext', () => {
+  /** @type {import('./client')} */
+  let client;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSanitizeRagOptions.mockReturnValue({
+      enabled: false,
+      k: 5,
+      filter: '',
+    });
+  });
+
+  it('should skip mandatory RAG search when toggle is off', async () => {
+    mockSanitizeRagOptions.mockReturnValue({
+      enabled: false,
+      k: 5,
+      filter: '',
+    });
+
+    client = new AgentClient({
+      req: {
+        user: { id: 'user-123' },
+        body: { rag: { enabled: false } },
+      },
+      res: {},
+      agent: {
+        id: 'agent-123',
+        provider: EModelEndpoint.openAI,
+        model_parameters: { model: 'gpt-4.1-nano' },
+        tools: ['file_search'],
+      },
+      endpoint: EModelEndpoint.agents,
+    });
+
+    const result = await client.getMandatoryRagContext([
+      { messageId: 'm1', text: 'What is in my docs?', isCreatedByUser: true },
+    ]);
+
+    expect(result).toBeUndefined();
+    expect(mockPrimeSearchFiles).not.toHaveBeenCalled();
+    expect(mockCreateFileSearchTool).not.toHaveBeenCalled();
+  });
+
+  it('should execute mandatory file_search and inject context when toggle is on', async () => {
+    const { checkAccess } = require('@librechat/api');
+
+    mockSanitizeRagOptions.mockReturnValue({
+      enabled: true,
+      k: 7,
+      filter: 'finance',
+    });
+    mockPrimeSearchFiles.mockResolvedValue({ files: [] });
+    checkAccess.mockResolvedValue(true);
+
+    const mockInvoke = jest.fn().mockResolvedValue(['File: foo.pdf\nContent: Relevant chunk', undefined]);
+    mockCreateFileSearchTool.mockResolvedValue({ invoke: mockInvoke });
+
+    client = new AgentClient({
+      req: {
+        user: { id: 'user-123' },
+        body: {
+          rag: { enabled: true, k: 7, filter: 'finance' },
+          files: [],
+        },
+      },
+      res: {},
+      agent: {
+        id: 'agent-123',
+        provider: EModelEndpoint.openAI,
+        model_parameters: { model: 'gpt-4.1-nano' },
+        tools: ['file_search'],
+        tool_resources: {},
+      },
+      endpoint: EModelEndpoint.agents,
+    });
+
+    const result = await client.getMandatoryRagContext([
+      { messageId: 'm1', text: 'Summarize the latest key points', isCreatedByUser: true },
+    ]);
+
+    expect(mockPrimeSearchFiles).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: 'agent-123',
+        rag: { enabled: true, k: 7, filter: 'finance' },
+      }),
+    );
+    expect(mockCreateFileSearchTool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'user-123',
+        rag: { enabled: true, k: 7, filter: 'finance' },
+      }),
+    );
+    expect(mockInvoke).toHaveBeenCalledWith({ query: 'Summarize the latest key points' });
+    expect(result).toContain('# Mandatory RAG Search Results');
+    expect(result).toContain('Relevant chunk');
+  });
+});
 
 describe('AgentClient - titleConvo', () => {
   let client;

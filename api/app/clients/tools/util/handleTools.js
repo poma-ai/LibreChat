@@ -39,7 +39,11 @@ const {
   createOpenAIImageTools,
 } = require('../');
 const { primeFiles: primeCodeFiles } = require('~/server/services/Files/Code/process');
-const { createFileSearchTool, primeFiles: primeSearchFiles } = require('./fileSearch');
+const {
+  createFileSearchTool,
+  primeFiles: primeSearchFiles,
+  sanitizeRagOptions,
+} = require('./fileSearch');
 const { getUserPluginAuthValue } = require('~/server/services/PluginService');
 const { createMCPTool, createMCPTools } = require('~/server/services/MCP');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
@@ -285,9 +289,15 @@ const loadTools = async ({
       continue;
     } else if (tool === Tools.file_search) {
       requestedTools[tool] = async () => {
+        const rag = sanitizeRagOptions(options.req?.body?.rag);
+        const requestFileIds = (options.req?.body?.files ?? [])
+          .map((file) => file?.file_id)
+          .filter((fileId) => typeof fileId === 'string');
         const { files, toolContext } = await primeSearchFiles({
           ...options,
           agentId: agent?.id,
+          rag,
+          requestFileIds,
         });
         if (toolContext) {
           toolContextMap[tool] = toolContext;
@@ -313,6 +323,7 @@ const loadTools = async ({
           userId: user,
           files,
           entity_id: agent?.id,
+          rag,
           fileCitations,
         });
       };
