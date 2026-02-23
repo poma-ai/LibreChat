@@ -37,6 +37,12 @@ function createCloseHandler(abortController) {
  * Returns streamId immediately, client subscribes separately via SSE.
  */
 const ResumableAgentController = async (req, res, next, initializeClient, addTitle) => {
+  logger.info('[ResumableAgentController] request received', {
+    endpoint: req.body?.endpointOption?.endpoint ?? req.body?.endpoint,
+    ragEnabled: req.body?.rag?.enabled === true,
+    hasFiles: !!(req.body?.files?.length),
+  });
+
   const {
     text,
     isRegenerate,

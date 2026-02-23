@@ -1,4 +1,5 @@
 require('events').EventEmitter.defaultMaxListeners = 100;
+const axios = require('axios');
 const { logger } = require('@librechat/data-schemas');
 const { getBufferString, HumanMessage } = require('@langchain/core/messages');
 const {
@@ -23,6 +24,7 @@ const {
   createMemoryProcessor,
   createMultiAgentMapper,
   filterMalformedContentParts,
+  generateShortLivedToken,
 } = require('@librechat/api');
 const {
   Callback,
@@ -51,6 +53,7 @@ const {
   createFileSearchTool,
   primeFiles: primeSearchFiles,
   sanitizeRagOptions,
+  formatResults: formatFileSearchResults,
 } = require('~/app/clients/tools/util/fileSearch');
 const { getConvoFiles } = require('~/models/Conversation');
 const BaseClient = require('~/app/clients/BaseClient');
@@ -126,30 +129,52 @@ class AgentClient extends BaseClient {
   checkVisionRequest() {}
 
   /**
-   * Executes file_search deterministically when global RAG is enabled.
-   * This bypasses model tool-call discretion and makes RAG toggle the only trigger.
+   * Executes RAG search deterministically when global RAG is enabled.
+   * When no files are attached: calls /query_global directly with the user's raw message
+   * as the query (no model rephrasing). On failure, returns undefined so the model can
+   * still use the file_search tool as fallback. When files are attached, uses the
+   * file_search tool with the user's message as query for per-file search.
    *
    * @param {Array<TMessage>} orderedMessages
    * @returns {Promise<string | undefined>}
    */
   async getMandatoryRagContext(orderedMessages) {
-    const rag = sanitizeRagOptions(this.options.req?.body?.rag);
-    if (!rag.enabled) {
+    /** When true, RAG context was injected via direct query_global (no files); omit file_search from tools so the model cannot issue a second, keyworded query. */
+    this.mandatoryRagUsedDirectQuery = false;
+    const bodyRag = this.options.req?.body?.rag;
+    const ephemeralFileSearchOn = this.options.req?.body?.ephemeralAgent?.file_search === true;
+    logger.info('[AgentClient#getMandatoryRagContext] called', {
+      hasReqBody: !!this.options.req?.body,
+      ragFromBody: !!bodyRag,
+      ragEnabledFromBody: bodyRag?.enabled,
+      ephemeralFileSearchOn,
+      messagesCount: orderedMessages?.length ?? 0,
+    });
+    const rag = sanitizeRagOptions(bodyRag);
+    const ragIntent = rag.enabled || ephemeralFileSearchOn;
+    if (!ragIntent) {
+      logger.info('[AgentClient#getMandatoryRagContext] Skip: RAG not enabled (and no ephemeral file_search)');
       return;
+    }
+    if (!rag.enabled && ephemeralFileSearchOn) {
+      rag.enabled = true;
     }
 
     const latestMessage = orderedMessages[orderedMessages.length - 1];
     const query = typeof latestMessage?.text === 'string' ? latestMessage.text.trim() : '';
     if (!query) {
+      logger.info('[AgentClient#getMandatoryRagContext] Skip: empty query');
       return;
     }
 
-    const hasFileSearchTool = (this.options.agent?.tools ?? []).some((tool) =>
+    const agentHasFileSearch = (this.options.agent?.tools ?? []).some((tool) =>
       typeof tool === 'string' ? tool === Tools.file_search : tool?.name === Tools.file_search,
     );
+    const hasFileSearchTool = agentHasFileSearch || (rag.enabled && ephemeralFileSearchOn);
     if (!hasFileSearchTool) {
-      logger.debug(
-        '[AgentClient#getMandatoryRagContext] RAG is enabled but file_search is not available on agent tools',
+      logger.info(
+        '[AgentClient#getMandatoryRagContext] Skip: RAG enabled but file_search not on agent tools (and no ephemeral file_search)',
+        { agentHasFileSearch, ephemeralFileSearchOn },
       );
       return;
     }
@@ -157,6 +182,127 @@ class AgentClient extends BaseClient {
     const requestFileIds = (this.options.req?.body?.files ?? [])
       .map((file) => file?.file_id)
       .filter((fileId) => typeof fileId === 'string');
+
+    const isGlobalRag = requestFileIds.length === 0;
+
+    logger.info('[AgentClient#getMandatoryRagContext] Entry', {
+      ragEnabled: rag.enabled,
+      queryLength: query.length,
+      requestFileIdsCount: requestFileIds.length,
+      isGlobalRag,
+      path: isGlobalRag ? 'direct query_global' : 'file_search tool (files attached)',
+    });
+
+    if (isGlobalRag) {
+      try {
+        const userId = this.options.req?.user?.id;
+        if (!userId) {
+          logger.debug('[AgentClient#getMandatoryRagContext] Skip: no userId');
+          return;
+        }
+        const jwtToken = generateShortLivedToken(userId);
+        if (!jwtToken) {
+          logger.warn('[AgentClient#getMandatoryRagContext] Skip: No JWT for direct query_global');
+          return;
+        }
+
+        const body = {
+          query,
+          entity_id: userId,
+          k: rag.k,
+        };
+        if (rag.filter) {
+          body.filter = rag.filter;
+        }
+
+        const url = `${process.env.RAG_API_URL}/query_global`;
+        logger.info('[AgentClient#getMandatoryRagContext] BEFORE POST query_global', {
+          url,
+          queryLength: query.length,
+          entity_id: userId,
+          k: rag.k,
+          hasFilter: !!rag.filter,
+        });
+
+        const globalResult = await axios.post(url, body, {
+          headers: {
+            Authorization: `Bearer ${jwtToken}`,
+            'Content-Type': 'application/json',
+          },
+        });
+
+        logger.info('[AgentClient#getMandatoryRagContext] AFTER POST query_global', {
+          status: globalResult?.status,
+          hasData: !!globalResult?.data,
+          dataIsArray: Array.isArray(globalResult?.data),
+          dataLength: Array.isArray(globalResult?.data) ? globalResult.data.length : undefined,
+        });
+
+        /** @type {boolean} */
+        let fileCitations = false;
+        if (this.options.req?.user != null) {
+          try {
+            fileCitations = await checkAccess({
+              user: this.options.req.user,
+              permissionType: PermissionTypes.FILE_CITATIONS,
+              permissions: [Permissions.USE],
+              getRoleByName,
+            });
+          } catch (accessError) {
+            logger.error(
+              '[AgentClient#getMandatoryRagContext] FILE_CITATIONS permission check failed:',
+              accessError,
+            );
+          }
+        }
+
+        const [formattedString] = formatFileSearchResults({
+          responses: [{ response: globalResult }],
+          fileCitations,
+        });
+
+        if (typeof formattedString !== 'string') {
+          logger.debug('[AgentClient#getMandatoryRagContext] Skip: formatFileSearchResults returned no string');
+          return;
+        }
+
+        const normalized = formattedString.trim();
+        if (
+          !normalized ||
+          normalized.startsWith('No content found in the files.') ||
+          normalized.startsWith('No results found or errors occurred while searching the files.')
+        ) {
+          logger.info('[AgentClient#getMandatoryRagContext] Skip: empty or no-content result from query_global', {
+            normalizedLength: normalized?.length ?? 0,
+            startsWithNoContent: normalized?.startsWith('No content found') ?? false,
+            startsWithNoResults: normalized?.startsWith('No results found') ?? false,
+          });
+          return;
+        }
+
+        logger.info(
+          '[AgentClient#getMandatoryRagContext] Injecting mandatory RAG context (direct query_global)',
+          { normalizedLength: normalized.length },
+        );
+        this.mandatoryRagUsedDirectQuery = true;
+        return `# Mandatory RAG Search Results\n${normalized}`;
+      } catch (error) {
+        logger.error(
+          '[AgentClient#getMandatoryRagContext] EXCEPTION direct query_global failed, model can use file_search as fallback',
+          {
+            message: error?.message ?? String(error),
+            code: error?.code,
+            responseStatus: error?.response?.status,
+            responseData: error?.response?.data != null ? '[present]' : undefined,
+          },
+        );
+        return;
+      }
+    }
+
+    logger.info('[AgentClient#getMandatoryRagContext] Using file_search tool path (files attached)', {
+      requestFileIdsCount: requestFileIds.length,
+    });
 
     try {
       const { files } = await primeSearchFiles({
@@ -195,6 +341,7 @@ class AgentClient extends BaseClient {
 
       const [searchContent] = await fileSearchTool.invoke({ query });
       if (typeof searchContent !== 'string') {
+        logger.debug('[AgentClient#getMandatoryRagContext] Skip (tool path): searchContent not a string');
         return;
       }
 
@@ -205,16 +352,21 @@ class AgentClient extends BaseClient {
         normalized.startsWith('No content found in the files.') ||
         normalized.startsWith('No results found or errors occurred while searching the files.')
       ) {
+        logger.info('[AgentClient#getMandatoryRagContext] Skip (tool path): empty or no-content result', {
+          normalizedLength: normalized?.length ?? 0,
+        });
         return;
       }
 
-      logger.debug(
-        '[AgentClient#getMandatoryRagContext] Injecting mandatory RAG search context for current turn',
+      logger.info(
+        '[AgentClient#getMandatoryRagContext] Injecting mandatory RAG context (file_search tool path)',
+        { normalizedLength: normalized.length },
       );
       return `# Mandatory RAG Search Results\n${normalized}`;
     } catch (error) {
-      logger.error('[AgentClient#getMandatoryRagContext] Failed to execute mandatory RAG search', {
-        error,
+      logger.error('[AgentClient#getMandatoryRagContext] EXCEPTION file_search tool path failed', {
+        message: error?.message ?? String(error),
+        code: error?.code,
       });
     }
   }
@@ -900,6 +1052,9 @@ class AgentClient extends BaseClient {
       };
 
       const toolSet = buildToolSet(this.options.agent);
+      if (this.mandatoryRagUsedDirectQuery) {
+        toolSet.delete(Tools.file_search);
+      }
       let { messages: initialMessages, indexTokenCountMap } = formatAgentMessages(
         payload,
         this.indexTokenCountMap,
@@ -910,12 +1065,25 @@ class AgentClient extends BaseClient {
        * @param {BaseMessage[]} messages
        */
       const runAgents = async (messages) => {
-        const agents = [this.options.agent];
+        let agents = [this.options.agent];
         // Include additional agents when:
         // - agentConfigs has agents (from addedConvo parallel execution or agent handoffs)
         // - Agents without incoming edges become start nodes and run in parallel automatically
         if (this.agentConfigs && this.agentConfigs.size > 0) {
           agents.push(...this.agentConfigs.values());
+        }
+        // When RAG context was injected via direct query_global, omit file_search so the model cannot issue a second, keyworded query.
+        if (this.mandatoryRagUsedDirectQuery) {
+          agents = agents.map((agent) => {
+            if (agent !== this.options.agent) {
+              return agent;
+            }
+            return {
+              ...agent,
+              tools: (agent.tools ?? []).filter((t) => t?.name !== Tools.file_search),
+              toolDefinitions: (agent.toolDefinitions ?? []).filter((d) => d?.name !== Tools.file_search),
+            };
+          });
         }
 
         if (agents[0].recursion_limit && typeof agents[0].recursion_limit === 'number') {

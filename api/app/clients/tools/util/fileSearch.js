@@ -337,4 +337,10 @@ Use the EXACT anchor markers shown below (copy them verbatim) immediately after 
   );
 };
 
-module.exports = { createFileSearchTool, primeFiles, fileSearchJsonSchema, sanitizeRagOptions };
+module.exports = {
+  createFileSearchTool,
+  primeFiles,
+  fileSearchJsonSchema,
+  sanitizeRagOptions,
+  formatResults,
+};
