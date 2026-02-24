@@ -377,6 +377,14 @@ router.post('/', async (req, res) => {
     metadata.temp_file_id = metadata.file_id;
     metadata.file_id = req.file_id;
 
+    logger.info('[POMA/RAG] POST /files received', {
+      file_id: metadata.file_id,
+      tool_resource: metadata.tool_resource ?? null,
+      agent_id: metadata.agent_id ?? null,
+      message_file: metadata.message_file,
+      rag_global: metadata.rag_global ?? null,
+    });
+
     if (isAssistantsEndpoint(metadata.endpoint)) {
       return await processFileUpload({ req, res, metadata });
     }

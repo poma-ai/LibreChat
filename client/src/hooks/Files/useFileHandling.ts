@@ -25,10 +25,14 @@ import { logger, validateFiles } from '~/utils';
 import useClientResize from './useClientResize';
 import useUpdateFiles from './useUpdateFiles';
 
+type UploadLifecycleState = 'not_started' | 'in_progress' | 'finished' | 'failed';
+
 type UseFileHandling = {
   fileSetter?: FileSetter;
   fileFilter?: (file: File) => boolean;
   additionalMetadata?: Record<string, string | undefined>;
+  setFilesLoading?: React.Dispatch<React.SetStateAction<boolean>>;
+  onUploadStateChange?: (fileId: string, state: UploadLifecycleState) => void;
 };
 
 const useFileHandling = (params?: UseFileHandling) => {
@@ -38,7 +42,8 @@ const useFileHandling = (params?: UseFileHandling) => {
   const [errors, setErrors] = useState<string[]>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
   const { startUploadTimer, clearUploadTimer } = useDelayedUploadToast();
-  const { files, setFiles, setFilesLoading, conversation } = useChatContext();
+  const { files, setFiles, setFilesLoading: chatSetFilesLoading, conversation } = useChatContext();
+  const setFilesLoading = params?.setFilesLoading ?? chatSetFilesLoading;
   const setEphemeralAgent = useSetRecoilState(
     ephemeralAgentByConvoId(conversation?.conversationId ?? Constants.NEW_CONVO),
   );
@@ -96,6 +101,7 @@ const useFileHandling = (params?: UseFileHandling) => {
       onSuccess: (data) => {
         clearUploadTimer(data.temp_file_id);
         console.log('upload success', data);
+        params?.onUploadStateChange?.(data.temp_file_id, 'finished');
         if (agent_id) {
           queryClient.refetchQueries([QueryKeys.agent, agent_id]);
           return;
@@ -133,6 +139,9 @@ const useFileHandling = (params?: UseFileHandling) => {
         console.log('upload error', error);
         const file_id = body.get('file_id');
         const tool_resource = body.get('tool_resource');
+        if (typeof file_id === 'string') {
+          params?.onUploadStateChange?.(file_id, 'failed');
+        }
         if (tool_resource === EToolResources.execute_code) {
           setEphemeralAgent((prev) => ({
             ...prev,
@@ -183,6 +192,16 @@ const useFileHandling = (params?: UseFileHandling) => {
       }
     }
 
+    const startMutation = () => {
+      console.log('[POMA/RAG] upload mutation firing', {
+        file_id: extendedFile.file_id,
+        tool_resource: extendedFile.tool_resource,
+        hasAgentId: !!formData.get('agent_id'),
+      });
+      params?.onUploadStateChange?.(extendedFile.file_id, 'in_progress');
+      uploadFile.mutate(formData);
+    };
+
     if (!isAssistantsEndpoint(endpointType ?? endpoint)) {
       if (!agent_id) {
         formData.append('message_file', 'true');
@@ -195,7 +214,7 @@ const useFileHandling = (params?: UseFileHandling) => {
         formData.append('agent_id', conversation.agent_id);
       }
 
-      uploadFile.mutate(formData);
+      startMutation();
       return;
     }
 
@@ -225,7 +244,7 @@ const useFileHandling = (params?: UseFileHandling) => {
       formData.append('model', convoModel);
     }
 
-    uploadFile.mutate(formData);
+    startMutation();
   };
 
   const loadImage = (extendedFile: ExtendedFile, preview: string) => {
@@ -239,6 +258,10 @@ const useFileHandling = (params?: UseFileHandling) => {
       };
       replaceFile(extendedFile);
 
+      console.log('[POMA/RAG] startUpload invoked (image)', {
+        file_id: extendedFile.file_id,
+        tool_resource: extendedFile.tool_resource,
+      });
       await startUpload(extendedFile);
       URL.revokeObjectURL(preview);
     };
@@ -248,6 +271,11 @@ const useFileHandling = (params?: UseFileHandling) => {
   const handleFiles = async (_files: FileList | File[], _toolResource?: string) => {
     abortControllerRef.current = new AbortController();
     const fileList = Array.from(_files);
+    console.log('[POMA/RAG] handleFiles called', {
+      fileCount: fileList.length,
+      toolResource: _toolResource,
+      ragGlobal: params?.additionalMetadata?.rag_global,
+    });
     /* Validate files */
     let filesAreValid: boolean;
     try {
@@ -298,6 +326,7 @@ const useFileHandling = (params?: UseFileHandling) => {
 
         // Add file immediately to show in UI
         addFile(initialExtendedFile);
+        params?.onUploadStateChange?.(file_id, 'not_started');
 
         // Check if HEIC conversion is needed and show toast
         const isHEIC =
@@ -376,6 +405,10 @@ const useFileHandling = (params?: UseFileHandling) => {
             continue;
           }
 
+          console.log('[POMA/RAG] startUpload invoked', {
+            file_id: updatedExtendedFile.file_id,
+            tool_resource: updatedExtendedFile.tool_resource,
+          });
           await startUpload(updatedExtendedFile);
         } else {
           // File wasn't processed, proceed with original
@@ -393,9 +426,14 @@ const useFileHandling = (params?: UseFileHandling) => {
             continue;
           }
 
+          console.log('[POMA/RAG] startUpload invoked', {
+            file_id: readyExtendedFile.file_id,
+            tool_resource: readyExtendedFile.tool_resource,
+          });
           await startUpload(readyExtendedFile);
         }
       } catch (error) {
+        params?.onUploadStateChange?.(file_id, 'failed');
         deleteFileById(file_id);
         console.log('file handling error', error);
         if (error instanceof Error && error.message.includes('HEIC')) {

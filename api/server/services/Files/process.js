@@ -471,6 +471,15 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
   const appConfig = req.config;
   const { agent_id, tool_resource, file_id, temp_file_id = null } = metadata;
 
+  logger.info('[POMA/RAG] processAgentFileUpload entered', {
+    file_id,
+    tool_resource,
+    agent_id: agent_id ?? null,
+    isGlobalRagUpload:
+      tool_resource === EToolResources.file_search &&
+      (metadata.rag_global === true || metadata.rag_global === 'true'),
+  });
+
   let messageAttachment = !!metadata.message_file;
   const isGlobalRagUpload =
     tool_resource === EToolResources.file_search &&
@@ -616,6 +625,7 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
   const source = getFileStrategy(appConfig, { isImage: isImageFile });
 
   if (tool_resource === EToolResources.file_search) {
+    logger.info('[POMA/RAG] file_search dual storage: starting storage + embed', { file_id });
     // FIRST: Upload to Storage for permanent backup (S3/local/etc.)
     const { handleFileUpload } = getStrategyFunctions(source);
     const sanitizedUploadFn = createSanitizedUploadWrapper(handleFileUpload);
@@ -627,6 +637,7 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
       entity_id,
     });
 
+    logger.info('[POMA/RAG] storage upload done, calling uploadVectors', { file_id });
     // SECOND: Upload to Vector DB
     const { uploadVectors } = require('./VectorDB/crud');
 
@@ -637,6 +648,10 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
       entity_id,
     });
 
+    logger.info('[POMA/RAG] uploadVectors returned', {
+      file_id,
+      embedded: embeddingResult?.embedded,
+    });
     // Vector status will be stored at root level, no need for metadata
     fileInfoMetadata = {};
   } else {

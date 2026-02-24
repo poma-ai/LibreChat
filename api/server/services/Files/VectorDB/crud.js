@@ -5,6 +5,95 @@ const { logger } = require('@librechat/data-schemas');
 const { FileSources } = require('librechat-data-provider');
 const { logAxiosError, generateShortLivedToken } = require('@librechat/api');
 
+/** @type {Map<string, Promise<unknown>>} */
+const userEmbedQueue = new Map();
+/** @type {Set<string>} */
+const serialEmbedUsers = new Set();
+
+function safeInt(value) {
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function getErrorBodyMessage(error) {
+  const data = error?.response?.data;
+  if (!data) {
+    return '';
+  }
+
+  if (typeof data === 'string') {
+    return data;
+  }
+
+  const candidates = [data.detail, data.message, data.error];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate) {
+      return candidate;
+    }
+  }
+
+  if (Array.isArray(data.errors) && data.errors.length > 0) {
+    return data.errors.map((entry) => String(entry)).join('; ');
+  }
+
+  return '';
+}
+
+function isTooManyJobsError(error) {
+  const status = safeInt(error?.response?.status);
+  const data = error?.response?.data;
+  const code = typeof data?.code === 'string' ? data.code : '';
+  const message = `${getErrorBodyMessage(error)} ${error?.message ?? ''}`.toLowerCase();
+
+  return (
+    (status === 400 || status === 403 || status == null) &&
+    (code === 'TOO_MANY_JOBS' || message.includes('too many jobs'))
+  );
+}
+
+async function enqueueUserEmbed(userId, task) {
+  const prev = userEmbedQueue.get(userId) ?? Promise.resolve();
+  const run = prev
+    .catch(() => undefined)
+    .then(task)
+    .finally(() => {
+      if (userEmbedQueue.get(userId) === run) {
+        userEmbedQueue.delete(userId);
+      }
+    });
+
+  userEmbedQueue.set(userId, run);
+  return run;
+}
+
+async function postEmbedRequest({ req, file, file_id, entity_id, storageMetadata }) {
+  logger.info('[POMA/RAG] postEmbedRequest sending /embed', {
+    file_id,
+    entity_id: entity_id ?? null,
+  });
+  const jwtToken = generateShortLivedToken(req.user.id);
+  const formData = new FormData();
+  formData.append('file_id', file_id);
+  formData.append('file', fs.createReadStream(file.path));
+  if (entity_id != null && entity_id) {
+    formData.append('entity_id', entity_id);
+  }
+
+  if (storageMetadata) {
+    formData.append('storage_metadata', JSON.stringify(storageMetadata));
+  }
+
+  const formHeaders = formData.getHeaders();
+
+  return axios.post(`${process.env.RAG_API_URL}/embed`, formData, {
+    headers: {
+      Authorization: `Bearer ${jwtToken}`,
+      accept: 'application/json',
+      ...formHeaders,
+    },
+  });
+}
+
 /**
  * Deletes a file from the vector database. This function takes a file object, constructs the full path, and
  * verifies the path's validity before deleting the file. If the path is invalid, an error is thrown.
@@ -69,29 +158,47 @@ async function uploadVectors({ req, file, file_id, entity_id, storageMetadata })
     throw new Error('RAG_API_URL not defined');
   }
 
+  logger.info('[POMA/RAG] uploadVectors called', {
+    file_id,
+    userId: req.user?.id,
+  });
+
   try {
-    const jwtToken = generateShortLivedToken(req.user.id);
-    const formData = new FormData();
-    formData.append('file_id', file_id);
-    formData.append('file', fs.createReadStream(file.path));
-    if (entity_id != null && entity_id) {
-      formData.append('entity_id', entity_id);
+    const userId = req.user.id;
+    const runEmbed = async () =>
+      postEmbedRequest({
+        req,
+        file,
+        file_id,
+        entity_id,
+        storageMetadata,
+      });
+
+    let response;
+    if (serialEmbedUsers.has(userId)) {
+      logger.info('[POMA/RAG] embed using serial queue (no prior failure)', { userId, file_id });
+      response = await enqueueUserEmbed(userId, runEmbed);
+    } else {
+      try {
+        logger.info('[POMA/RAG] embed first attempt', { file_id });
+        response = await runEmbed();
+        logger.info('[POMA/RAG] embed first attempt succeeded', { file_id });
+      } catch (error) {
+        if (!isTooManyJobsError(error)) {
+          throw error;
+        }
+
+        serialEmbedUsers.add(userId);
+        logger.warn('[POMA/RAG] embed rate-limited, retrying via queue (second /embed)', {
+          userId,
+          file_id,
+          status: error?.response?.status,
+          body: error?.response?.data,
+        });
+
+        response = await enqueueUserEmbed(userId, runEmbed);
+      }
     }
-
-    // Include storage metadata for RAG API to store with embeddings
-    if (storageMetadata) {
-      formData.append('storage_metadata', JSON.stringify(storageMetadata));
-    }
-
-    const formHeaders = formData.getHeaders();
-
-    const response = await axios.post(`${process.env.RAG_API_URL}/embed`, formData, {
-      headers: {
-        Authorization: `Bearer ${jwtToken}`,
-        accept: 'application/json',
-        ...formHeaders,
-      },
-    });
 
     const responseData = response.data;
     logger.debug('Response from embedding file', responseData);
