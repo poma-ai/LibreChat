@@ -1,15 +1,15 @@
-import { useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { AttachmentIcon } from '@librechat/client';
 import { EToolResources } from 'librechat-data-provider';
-import { useRecoilState } from 'recoil';
-import type { ExtendedFile } from '~/common';
+import { useRecoilState, useSetRecoilState } from 'recoil';
+import type { ExtendedFile, RagUploadVisualStatus } from '~/common';
 import FileRow from '~/components/Chat/Input/Files/FileRow';
 import { useFileHandling, useLocalize } from '~/hooks';
-import { useChatContext } from '~/Providers';
 import store from '~/store';
 
 const DEFAULT_TOP_K = 5;
 const MIN_TOP_K = 1;
+const RAG_PROGRESS_COOLDOWN_MS = 10_000;
 
 const sanitizeTopK = (value: number) => {
   if (!Number.isFinite(value)) {
@@ -21,15 +21,85 @@ const sanitizeTopK = (value: number) => {
 export default function RAGPanel() {
   const localize = useLocalize();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const { setFilesLoading } = useChatContext();
+  const [, setRagFilesLoading] = useState(false);
   const [files, setFiles] = useState<Map<string, ExtendedFile>>(new Map());
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [ragTopK, setRagTopK] = useRecoilState(store.ragTopK);
   const [ragFilter, setRagFilter] = useRecoilState(store.ragFilter);
+  const setRagUploadProgress = useSetRecoilState(store.ragUploadProgress);
+
+  const handleRagUploadStateChange = useCallback(
+    (fileId: string, state: RagUploadVisualStatus) => {
+      setRagUploadProgress((prev) => {
+        const inIdleLikeState = prev.state === 'idle' || prev.state === 'cooldown';
+
+        if (inIdleLikeState && state !== 'not_started') {
+          return prev;
+        }
+
+        const base =
+          inIdleLikeState && state === 'not_started'
+            ? {
+                batchId: prev.batchId + 1,
+                state: 'running' as const,
+                files: {} as Record<string, RagUploadVisualStatus>,
+                cooldownUntil: undefined,
+              }
+            : {
+                ...prev,
+                state: 'running' as const,
+                cooldownUntil: undefined,
+              };
+
+        if (base.files[fileId] === state) {
+          return base;
+        }
+
+        const nextFiles = {
+          ...base.files,
+          [fileId]: state,
+        };
+        const statuses = Object.values(nextFiles);
+
+        if (statuses.length === 0) {
+          return base;
+        }
+
+        const allTerminal = statuses.every((status) => status === 'finished' || status === 'failed');
+        const allFinished = statuses.every((status) => status === 'finished');
+
+        if (allFinished) {
+          return {
+            ...base,
+            files: nextFiles,
+            state: 'cooldown',
+            cooldownUntil: Date.now() + RAG_PROGRESS_COOLDOWN_MS,
+          };
+        }
+
+        if (allTerminal) {
+          return {
+            batchId: base.batchId,
+            state: 'idle',
+            files: {},
+            cooldownUntil: undefined,
+          };
+        }
+
+        return {
+          ...base,
+          files: nextFiles,
+        };
+      });
+    },
+    [setRagUploadProgress],
+  );
 
   const { handleFiles, handleFileChange } = useFileHandling({
     fileSetter: setFiles,
+    setFilesLoading: setRagFilesLoading,
     additionalMetadata: { rag_global: 'true' },
+    onUploadStateChange: handleRagUploadStateChange,
   });
 
   const handleSelectFiles = () => {
@@ -43,12 +113,21 @@ export default function RAGPanel() {
     if (!droppedFiles || droppedFiles.length === 0) {
       return;
     }
-    setFilesLoading(true);
+    setRagFilesLoading(true);
     await handleFiles(droppedFiles, EToolResources.file_search);
   };
 
   return (
     <div className="w-full space-y-3">
+      {/* File input lives outside the drop zone so a single drop only triggers onDrop, not also input's onChange */}
+      <input
+        multiple={true}
+        type="file"
+        style={{ display: 'none' }}
+        tabIndex={-1}
+        ref={fileInputRef}
+        onChange={(event) => handleFileChange(event, EToolResources.file_search)}
+      />
       <div
         className={`rounded-lg border-2 border-dashed p-3 transition-colors ${
           isDraggingOver
@@ -69,6 +148,7 @@ export default function RAGPanel() {
         }}
         onDrop={async (event) => {
           event.preventDefault();
+          event.stopPropagation();
           setIsDraggingOver(false);
           await uploadDroppedFiles(event.dataTransfer.files);
         }}
@@ -87,20 +167,12 @@ export default function RAGPanel() {
             {localize('com_sidepanel_rag_upload')}
           </div>
         </button>
-        <input
-          multiple={true}
-          type="file"
-          style={{ display: 'none' }}
-          tabIndex={-1}
-          ref={fileInputRef}
-          onChange={(event) => handleFileChange(event, EToolResources.file_search)}
-        />
       </div>
 
       <FileRow
         files={files}
         setFiles={setFiles}
-        setFilesLoading={setFilesLoading}
+        setFilesLoading={setRagFilesLoading}
         tool_resource={EToolResources.file_search}
         Wrapper={({ children }) => <div className="flex flex-wrap gap-2">{children}</div>}
       />
