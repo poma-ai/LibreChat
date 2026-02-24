@@ -21,6 +21,7 @@ const sanitizeTopK = (value: number) => {
 export default function RAGPanel() {
   const localize = useLocalize();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dropInProgressRef = useRef(false);
   const [, setRagFilesLoading] = useState(false);
   const [files, setFiles] = useState<Map<string, ExtendedFile>>(new Map());
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -113,9 +114,33 @@ export default function RAGPanel() {
     if (!droppedFiles || droppedFiles.length === 0) {
       return;
     }
+    dropInProgressRef.current = true;
     setRagFilesLoading(true);
-    await handleFiles(droppedFiles, EToolResources.file_search);
+    try {
+      await handleFiles(droppedFiles, EToolResources.file_search);
+    } finally {
+      // Ignore any input onChange fired by the same drop (some browsers populate the input too)
+      setTimeout(() => {
+        dropInProgressRef.current = false;
+      }, 500);
+    }
   };
+
+  const onFileInputChange = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>, toolResource: string) => {
+      const fileCount = event.target.files?.length ?? 0;
+      if (dropInProgressRef.current) {
+        console.log('[POMA/RAG] file input onChange fired but ignored (drop in progress)', {
+          fileCount,
+        });
+        event.target.value = '';
+        return;
+      }
+      console.log('[POMA/RAG] file input onChange fired, handling', { fileCount, toolResource });
+      handleFileChange(event, toolResource);
+    },
+    [handleFileChange],
+  );
 
   return (
     <div className="w-full space-y-3">
@@ -126,7 +151,7 @@ export default function RAGPanel() {
         style={{ display: 'none' }}
         tabIndex={-1}
         ref={fileInputRef}
-        onChange={(event) => handleFileChange(event, EToolResources.file_search)}
+        onChange={(event) => onFileInputChange(event, EToolResources.file_search)}
       />
       <div
         className={`rounded-lg border-2 border-dashed p-3 transition-colors ${
@@ -150,6 +175,9 @@ export default function RAGPanel() {
           event.preventDefault();
           event.stopPropagation();
           setIsDraggingOver(false);
+          console.log('[POMA/RAG] drop zone onDrop fired', {
+            fileCount: event.dataTransfer?.files?.length ?? 0,
+          });
           await uploadDroppedFiles(event.dataTransfer.files);
         }}
       >

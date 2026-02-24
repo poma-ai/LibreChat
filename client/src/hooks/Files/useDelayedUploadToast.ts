@@ -13,7 +13,12 @@ export const useDelayedUploadToast = () => {
     return baseDelay + additionalDelay;
   };
 
-  const startUploadTimer = (fileId: string, fileName: string, fileSize: number) => {
+  const startUploadTimer = (
+    fileId: string,
+    fileName: string,
+    fileSize: number,
+    isRagOrFileSearch?: boolean,
+  ) => {
     const delay = determineDelay(fileSize);
 
     if (uploadTimers[fileId]) {
@@ -21,7 +26,9 @@ export const useDelayedUploadToast = () => {
     }
 
     const timer = setTimeout(() => {
-      const message = localize('com_ui_upload_delay', { 0: fileName });
+      const message = isRagOrFileSearch
+        ? localize('com_ui_upload_delay_rag', { 0: fileName })
+        : localize('com_ui_upload_delay', { 0: fileName });
       showToast({
         message,
         status: 'warning',

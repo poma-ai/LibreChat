@@ -166,7 +166,8 @@ const useFileHandling = (params?: UseFileHandling) => {
 
   const startUpload = async (extendedFile: ExtendedFile) => {
     const filename = extendedFile.file?.name ?? 'File';
-    startUploadTimer(extendedFile.file_id, filename, extendedFile.size);
+    const isRagOrFileSearch = extendedFile.tool_resource === EToolResources.file_search;
+    startUploadTimer(extendedFile.file_id, filename, extendedFile.size, isRagOrFileSearch);
 
     const formData = new FormData();
     formData.append('endpoint', endpoint);
