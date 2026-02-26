@@ -623,21 +623,31 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
   let storageResult, embeddingResult;
   const isImageFile = file.mimetype.startsWith('image');
   const source = getFileStrategy(appConfig, { isImage: isImageFile });
+  const isRagFileSearchUpload = tool_resource === EToolResources.file_search;
+  const skipInitialStorageUpload = isRagFileSearchUpload && source === FileSources.vectordb;
 
-  if (tool_resource === EToolResources.file_search) {
+  if (isRagFileSearchUpload) {
     logger.info('[POMA/RAG] file_search dual storage: starting storage + embed', { file_id });
-    // FIRST: Upload to Storage for permanent backup (S3/local/etc.)
-    const { handleFileUpload } = getStrategyFunctions(source);
-    const sanitizedUploadFn = createSanitizedUploadWrapper(handleFileUpload);
-    storageResult = await sanitizedUploadFn({
-      req,
-      file,
-      file_id,
-      basePath,
-      entity_id,
-    });
+    if (!skipInitialStorageUpload) {
+      // FIRST: Upload to Storage for permanent backup (S3/local/etc.)
+      const { handleFileUpload } = getStrategyFunctions(source);
+      const sanitizedUploadFn = createSanitizedUploadWrapper(handleFileUpload);
+      storageResult = await sanitizedUploadFn({
+        req,
+        file,
+        file_id,
+        basePath,
+        entity_id,
+      });
 
-    logger.info('[POMA/RAG] storage upload done, calling uploadVectors', { file_id });
+      logger.info('[POMA/RAG] storage upload done, calling uploadVectors', { file_id });
+    } else {
+      logger.info('[POMA/RAG] skipping initial storage upload (vectordb source)', {
+        file_id,
+        source,
+      });
+    }
+
     // SECOND: Upload to Vector DB
     const { uploadVectors } = require('./VectorDB/crud');
 
@@ -652,6 +662,9 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
       file_id,
       embedded: embeddingResult?.embedded,
     });
+    if (skipInitialStorageUpload) {
+      storageResult = embeddingResult;
+    }
     // Vector status will be stored at root level, no need for metadata
     fileInfoMetadata = {};
   } else {

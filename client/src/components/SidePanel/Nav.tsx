@@ -12,6 +12,39 @@ import { ActivePanelProvider, useActivePanel } from '~/Providers';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
+function ProgressOverlay({ link }: { link: NavProps['links'][number] }) {
+  const indicator = link.progressIndicator;
+  if (!indicator?.active) {
+    return null;
+  }
+
+  return (
+    <span className="pointer-events-none absolute inset-0 overflow-hidden rounded-md" aria-hidden="true">
+      <span className="absolute inset-0 bg-surface-secondary opacity-60" />
+      <span className="absolute inset-0 flex">
+        {indicator.redPct > 0 && (
+          <span
+            className="h-full bg-red-500/30 transition-all duration-300"
+            style={{ width: `${indicator.redPct}%` }}
+          />
+        )}
+        {indicator.yellowPct > 0 && (
+          <span
+            className="h-full bg-yellow-400/30 transition-all duration-300"
+            style={{ width: `${indicator.yellowPct}%` }}
+          />
+        )}
+        {indicator.greenPct > 0 && (
+          <span
+            className="h-full bg-green-500/30 transition-all duration-300"
+            style={{ width: `${indicator.greenPct}%` }}
+          />
+        )}
+      </span>
+    </span>
+  );
+}
+
 function NavContent({ links, isCollapsed, resize }: Omit<NavProps, 'defaultActive'>) {
   const localize = useLocalize();
   const { active, setActive } = useActivePanel();
@@ -38,6 +71,7 @@ function NavContent({ links, isCollapsed, resize }: Omit<NavProps, 'defaultActiv
                         <Button
                           variant="ghost"
                           size="icon"
+                          className="relative overflow-hidden"
                           onClick={(e) => {
                             if (link.onClick) {
                               link.onClick(e);
@@ -48,7 +82,8 @@ function NavContent({ links, isCollapsed, resize }: Omit<NavProps, 'defaultActiv
                             resize && resize(25);
                           }}
                         >
-                          <link.icon className="h-4 w-4 text-text-secondary" />
+                          <ProgressOverlay link={link} />
+                          <link.icon className="relative z-10 h-4 w-4 text-text-secondary" />
                           <span className="sr-only">{localize(link.title)}</span>
                         </Button>
                       }
@@ -68,7 +103,7 @@ function NavContent({ links, isCollapsed, resize }: Omit<NavProps, 'defaultActiv
                               <Button
                                 variant="outline"
                                 size="sm"
-                                className="w-full flex-1 justify-start bg-transparent text-text-secondary data-[state=open]:bg-surface-secondary data-[state=open]:text-text-primary"
+                                className="relative w-full flex-1 justify-start overflow-hidden bg-transparent text-text-secondary data-[state=open]:bg-surface-secondary data-[state=open]:text-text-primary"
                                 onClick={(e) => {
                                   if (link.onClick) {
                                     link.onClick(e);
@@ -76,12 +111,13 @@ function NavContent({ links, isCollapsed, resize }: Omit<NavProps, 'defaultActiv
                                   }
                                 }}
                               >
-                                <link.icon className="mr-2 h-4 w-4" aria-hidden="true" />
-                                {localize(link.title)}
+                                <ProgressOverlay link={link} />
+                                <link.icon className="relative z-10 mr-2 h-4 w-4" aria-hidden="true" />
+                                <span className="relative z-10">{localize(link.title)}</span>
                                 {link.label != null && link.label && (
                                   <span
                                     className={cn(
-                                      'ml-auto opacity-100 transition-all duration-300 ease-in-out',
+                                      'relative z-10 ml-auto opacity-100 transition-all duration-300 ease-in-out',
                                       variant === 'default' ? 'text-text-primary' : '',
                                     )}
                                   >

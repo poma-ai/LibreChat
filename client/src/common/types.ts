@@ -122,11 +122,33 @@ export type IconsRecord = {
 
 export type AgentIconMapProps = IconMapProps & { agentName?: string };
 
+export type RagUploadVisualStatus = 'not_started' | 'in_progress' | 'finished' | 'failed';
+
+export type RagUploadProgressState = {
+  batchId: number;
+  state: 'idle' | 'running' | 'cooldown';
+  files: Record<string, RagUploadVisualStatus>;
+  cooldownUntil?: number;
+};
+
+export type RagUploadProgressIndicator = {
+  active: boolean;
+  state: 'running' | 'cooldown';
+  total: number;
+  notStarted: number;
+  inProgress: number;
+  finished: number;
+  redPct: number;
+  yellowPct: number;
+  greenPct: number;
+};
+
 export type NavLink = {
   title: TranslationKeys;
   label?: string;
   icon: LucideIcon | React.FC;
   Component?: React.ComponentType;
+  progressIndicator?: RagUploadProgressIndicator;
   toggle?: {
     checked: boolean;
     onCheckedChange: (checked: boolean) => void;

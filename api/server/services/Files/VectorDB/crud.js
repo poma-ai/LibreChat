@@ -43,7 +43,13 @@ function isTooManyJobsError(error) {
   const status = safeInt(error?.response?.status);
   const data = error?.response?.data;
   const code = typeof data?.code === 'string' ? data.code : '';
+  const source = typeof data?.source === 'string' ? data.source.toLowerCase() : '';
+  const retryable = data?.retryable === true;
   const message = `${getErrorBodyMessage(error)} ${error?.message ?? ''}`.toLowerCase();
+
+  if (retryable && source === 'poma') {
+    return true;
+  }
 
   return (
     (status === 400 || status === 403 || status == null) &&

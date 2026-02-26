@@ -13,7 +13,7 @@ import {
 } from 'recoil';
 import { LocalStorageKeys, isEphemeralAgentId, Constants } from 'librechat-data-provider';
 import type { TMessage, TPreset, TConversation, TSubmission } from 'librechat-data-provider';
-import type { TOptionSettings, ExtendedFile } from '~/common';
+import type { TOptionSettings, ExtendedFile, RagUploadProgressState } from '~/common';
 import {
   clearModelForNonEphemeralAgent,
   createChatSearchParams,
@@ -136,6 +136,15 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
 const filesByIndex = atomFamily<Map<string, ExtendedFile>, string | number>({
   key: 'filesByIndex',
   default: new Map(),
+});
+
+const ragUploadProgress = atom<RagUploadProgressState>({
+  key: 'ragUploadProgress',
+  default: {
+    batchId: 0,
+    state: 'idle',
+    files: {},
+  },
 });
 
 const conversationKeysAtom = atom<(string | number)[]>({
@@ -399,6 +408,7 @@ export default {
   conversationKeysAtom,
   conversationByIndex,
   filesByIndex,
+  ragUploadProgress,
   presetByIndex,
   submissionByIndex,
   textByIndex,

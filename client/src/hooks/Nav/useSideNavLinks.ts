@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useRecoilState } from 'recoil';
 import { Blocks, MCPIcon, AttachmentIcon } from '@librechat/client';
 import {
@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { TInterfaceConfig, TEndpointsConfig } from 'librechat-data-provider';
 import MCPBuilderPanel from '~/components/SidePanel/MCPBuilder/MCPBuilderPanel';
-import type { NavLink } from '~/common';
+import type { NavLink, RagUploadProgressState } from '~/common';
 import AgentPanelSwitch from '~/components/SidePanel/Agents/AgentPanelSwitch';
 import BookmarkPanel from '~/components/SidePanel/Bookmarks/BookmarkPanel';
 import PanelSwitch from '~/components/SidePanel/Builder/PanelSwitch';
@@ -30,6 +30,59 @@ import { MemoryPanel } from '~/components/SidePanel/Memories';
 import FilesPanel from '~/components/SidePanel/Files/Panel';
 import { useHasAccess, useMCPServerManager } from '~/hooks';
 import store from '~/store';
+
+function getRagProgressIndicator(progressState: RagUploadProgressState) {
+  if (!progressState || progressState.state === 'idle') {
+    return undefined;
+  }
+
+  const statuses = Object.values(progressState.files ?? {});
+  if (statuses.length === 0) {
+    return undefined;
+  }
+
+  const total = statuses.length;
+
+  if (progressState.state === 'cooldown') {
+    return {
+      active: true,
+      state: 'cooldown' as const,
+      total,
+      notStarted: 0,
+      inProgress: 0,
+      finished: total,
+      redPct: 0,
+      yellowPct: 0,
+      greenPct: 100,
+    };
+  }
+
+  let notStarted = 0;
+  let inProgress = 0;
+  let finished = 0;
+
+  for (const status of statuses) {
+    if (status === 'finished') {
+      finished += 1;
+    } else if (status === 'in_progress') {
+      inProgress += 1;
+    } else {
+      notStarted += 1;
+    }
+  }
+
+  return {
+    active: true,
+    state: 'running' as const,
+    total,
+    notStarted,
+    inProgress,
+    finished,
+    redPct: (notStarted / total) * 100,
+    yellowPct: (inProgress / total) * 100,
+    greenPct: (finished / total) * 100,
+  };
+}
 
 export default function useSideNavLinks({
   hidePanel,
@@ -47,6 +100,7 @@ export default function useSideNavLinks({
   endpointsConfig: TEndpointsConfig;
 }) {
   const [ragEnabled, setRagEnabled] = useRecoilState(store.ragEnabled);
+  const [ragUploadProgress, setRagUploadProgress] = useRecoilState(store.ragUploadProgress);
   const hasAccessToPrompts = useHasAccess({
     permissionType: PermissionTypes.PROMPTS,
     permission: Permissions.USE,
@@ -84,6 +138,36 @@ export default function useSideNavLinks({
     permission: Permissions.USE,
   });
   const { availableMCPServers } = useMCPServerManager();
+  const ragProgressIndicator = useMemo(
+    () => getRagProgressIndicator(ragUploadProgress),
+    [ragUploadProgress],
+  );
+
+  useEffect(() => {
+    if (ragUploadProgress.state !== 'cooldown' || !ragUploadProgress.cooldownUntil) {
+      return;
+    }
+
+    const delay = Math.max(0, ragUploadProgress.cooldownUntil - Date.now());
+    const timeoutId = window.setTimeout(() => {
+      setRagUploadProgress((prev) => {
+        if (prev.state !== 'cooldown' || !prev.cooldownUntil) {
+          return prev;
+        }
+        if (prev.cooldownUntil > Date.now()) {
+          return prev;
+        }
+        return {
+          batchId: prev.batchId,
+          state: 'idle',
+          files: {},
+          cooldownUntil: undefined,
+        };
+      });
+    }, delay + 10);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [ragUploadProgress, setRagUploadProgress]);
 
   const Links = useMemo(() => {
     const links: NavLink[] = [];
@@ -163,6 +247,7 @@ export default function useSideNavLinks({
         icon: Search,
         id: 'rag',
         Component: RAGPanel,
+        progressIndicator: ragProgressIndicator,
         toggle: {
           checked: ragEnabled,
           onCheckedChange: setRagEnabled,
@@ -227,6 +312,7 @@ export default function useSideNavLinks({
     availableMCPServers,
     hasAccessToUseMCPSettings,
     hasAccessToCreateMCP,
+    ragProgressIndicator,
     ragEnabled,
     setRagEnabled,
     hidePanel,
