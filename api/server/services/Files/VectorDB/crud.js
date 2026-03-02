@@ -6,9 +6,25 @@ const { FileSources } = require('librechat-data-provider');
 const { logAxiosError, generateShortLivedToken } = require('@librechat/api');
 
 /** @type {Map<string, Promise<unknown>>} */
-const userEmbedQueue = new Map();
+const embedQueueByKey = new Map();
 /** @type {Set<string>} */
-const serialEmbedUsers = new Set();
+const serialEmbedKeys = new Set();
+
+const GLOBAL_EMBED_QUEUE_KEY = 'poma:global';
+const EMBED_QUEUE_SCOPE = (process.env.RAG_EMBED_QUEUE_SCOPE ?? 'global').toLowerCase();
+const EMBED_RETRY_MAX_ATTEMPTS = Math.max(
+  1,
+  safeInt(process.env.RAG_EMBED_RETRY_MAX_ATTEMPTS) ?? 6,
+);
+const EMBED_RETRY_BASE_DELAY_MS = Math.max(
+  0,
+  safeInt(process.env.RAG_EMBED_RETRY_BASE_DELAY_MS) ?? 1000,
+);
+const EMBED_RETRY_MAX_DELAY_MS = Math.max(
+  EMBED_RETRY_BASE_DELAY_MS,
+  safeInt(process.env.RAG_EMBED_RETRY_MAX_DELAY_MS) ?? 15000,
+);
+const EMBED_RETRY_JITTER_MS = Math.max(0, safeInt(process.env.RAG_EMBED_RETRY_JITTER_MS) ?? 250);
 
 function safeInt(value) {
   const parsed = Number.parseInt(String(value), 10);
@@ -39,7 +55,18 @@ function getErrorBodyMessage(error) {
   return '';
 }
 
-function isTooManyJobsError(error) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getEmbedQueueKey(userId) {
+  if (EMBED_QUEUE_SCOPE === 'user') {
+    return `user:${userId}`;
+  }
+  return GLOBAL_EMBED_QUEUE_KEY;
+}
+
+function classifyEmbedError(error) {
   const status = safeInt(error?.response?.status);
   const data = error?.response?.data;
   const code = typeof data?.code === 'string' ? data.code : '';
@@ -47,29 +74,167 @@ function isTooManyJobsError(error) {
   const retryable = data?.retryable === true;
   const message = `${getErrorBodyMessage(error)} ${error?.message ?? ''}`.toLowerCase();
 
-  if (retryable && source === 'poma') {
-    return true;
-  }
+  const structuredRetryable = retryable && (source === 'poma' || source === 'vector_db');
+  const knownRetryableCode =
+    code === 'TOO_MANY_JOBS' ||
+    code === 'POMA_RETRYABLE_UPSTREAM_ERROR' ||
+    code === 'VECTOR_DB_TRANSIENT_ERROR';
+  const retryableCode = knownRetryableCode && (!source || source === 'poma' || source === 'vector_db');
+  const legacyTooManyJobs =
+    (status === 400 || status === 403 || status === 429 || status === 503 || status == null) &&
+    (code === 'TOO_MANY_JOBS' || message.includes('too many jobs'));
 
-  return (
-    (status === 400 || status === 403 || status == null) &&
-    (code === 'TOO_MANY_JOBS' || message.includes('too many jobs'))
-  );
+  return {
+    status,
+    data,
+    code,
+    source,
+    message,
+    retryable: structuredRetryable || retryableCode || legacyTooManyJobs,
+  };
 }
 
-async function enqueueUserEmbed(userId, task) {
-  const prev = userEmbedQueue.get(userId) ?? Promise.resolve();
+function isRetryableEmbedError(error) {
+  return classifyEmbedError(error).retryable;
+}
+
+function computeRetryDelayMs(failedAttemptCount) {
+  const exponentialDelay = EMBED_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, failedAttemptCount - 1);
+  const cappedDelay = Math.min(exponentialDelay, EMBED_RETRY_MAX_DELAY_MS);
+  if (EMBED_RETRY_JITTER_MS <= 0) {
+    return cappedDelay;
+  }
+  const jitter = Math.floor(Math.random() * (EMBED_RETRY_JITTER_MS + 1));
+  return cappedDelay + jitter;
+}
+
+function toEmbedResponseError(responseData, statusCode = 500) {
+  const detail =
+    (typeof responseData?.detail === 'string' && responseData.detail) ||
+    (typeof responseData?.message === 'string' && responseData.message) ||
+    (typeof responseData?.error === 'string' && responseData.error) ||
+    'File embedding failed.';
+  const error = new Error(detail);
+  error.name = 'EmbedResponseError';
+  error.response = {
+    status: statusCode,
+    data: responseData,
+  };
+  return error;
+}
+
+function buildUploadError(error, { file_id }) {
+  if (error?.name === 'VectorUploadError') {
+    return error;
+  }
+
+  const classification = classifyEmbedError(error);
+  const detail = getErrorBodyMessage(error) || error?.message || 'An error occurred during file upload.';
+  const messagePrefix = classification.code
+    ? `Error uploading vectors [${classification.code}]`
+    : 'Error uploading vectors';
+  const wrappedError = new Error(`${messagePrefix}: ${detail}`);
+  wrappedError.name = 'VectorUploadError';
+  wrappedError.file_id = file_id;
+  wrappedError.retryable = classification.retryable;
+  wrappedError.code = classification.code || undefined;
+  wrappedError.source = classification.source || undefined;
+  wrappedError.status = classification.status;
+  wrappedError.detail = detail;
+  wrappedError.cause = error;
+
+  if (classification.data && typeof classification.data === 'object') {
+    wrappedError.responseData = classification.data;
+    if (classification.data.upstream_status != null) {
+      wrappedError.upstream_status = classification.data.upstream_status;
+    }
+    if (classification.data.upstream_code != null) {
+      wrappedError.upstream_code = classification.data.upstream_code;
+    }
+    if (classification.data.upstream_detail != null) {
+      wrappedError.upstream_detail = classification.data.upstream_detail;
+    }
+    if (classification.data.attempts != null) {
+      wrappedError.attempts = classification.data.attempts;
+    }
+  }
+
+  return wrappedError;
+}
+
+async function enqueueEmbedByKey(queueKey, task) {
+  const prev = embedQueueByKey.get(queueKey) ?? Promise.resolve();
   const run = prev
     .catch(() => undefined)
     .then(task)
     .finally(() => {
-      if (userEmbedQueue.get(userId) === run) {
-        userEmbedQueue.delete(userId);
+      if (embedQueueByKey.get(queueKey) === run) {
+        embedQueueByKey.delete(queueKey);
       }
     });
 
-  userEmbedQueue.set(userId, run);
+  embedQueueByKey.set(queueKey, run);
   return run;
+}
+
+async function runQueuedEmbedWithRetries({ runEmbed, queueKey, file_id, initialError }) {
+  let retryableFailureCount = 0;
+  let retriedNonRetryableOnce = false;
+  let currentError = initialError;
+
+  while (true) {
+    if (currentError) {
+      const classification = classifyEmbedError(currentError);
+
+      if (classification.retryable) {
+        retryableFailureCount += 1;
+        if (retryableFailureCount >= EMBED_RETRY_MAX_ATTEMPTS) {
+          logger.error('[POMA/RAG] queued embed retry attempts exhausted', {
+            queueKey,
+            file_id,
+            retryableFailureCount,
+            maxAttempts: EMBED_RETRY_MAX_ATTEMPTS,
+            status: classification.status,
+            code: classification.code,
+            source: classification.source,
+            body: classification.data,
+          });
+          throw currentError;
+        }
+
+        const delayMs = computeRetryDelayMs(retryableFailureCount);
+        logger.warn('[POMA/RAG] queued embed retryable failure, backing off before retry', {
+          queueKey,
+          file_id,
+          failedAttempts: retryableFailureCount,
+          maxAttempts: EMBED_RETRY_MAX_ATTEMPTS,
+          delayMs,
+          status: classification.status,
+          code: classification.code,
+          source: classification.source,
+        });
+        await sleep(delayMs);
+      } else if (!retriedNonRetryableOnce) {
+        retriedNonRetryableOnce = true;
+        logger.warn('[POMA/RAG] queued embed non-retryable failure, retrying once immediately', {
+          queueKey,
+          file_id,
+          status: classification.status,
+          code: classification.code,
+          source: classification.source,
+          body: classification.data,
+        });
+      } else {
+        throw currentError;
+      }
+    }
+
+    try {
+      return await runEmbed();
+    } catch (error) {
+      currentError = error;
+    }
+  }
 }
 
 async function postEmbedRequest({ req, file, file_id, entity_id, storageMetadata }) {
@@ -171,6 +336,7 @@ async function uploadVectors({ req, file, file_id, entity_id, storageMetadata })
 
   try {
     const userId = req.user.id;
+    const queueKey = getEmbedQueueKey(userId);
     const runEmbed = async () =>
       postEmbedRequest({
         req,
@@ -181,40 +347,90 @@ async function uploadVectors({ req, file, file_id, entity_id, storageMetadata })
       });
 
     let response;
-    if (serialEmbedUsers.has(userId)) {
-      logger.info('[POMA/RAG] embed using serial queue (no prior failure)', { userId, file_id });
-      response = await enqueueUserEmbed(userId, runEmbed);
+    if (serialEmbedKeys.has(queueKey)) {
+      logger.info('[POMA/RAG] embed using active serial queue', { userId, queueKey, file_id });
+      response = await enqueueEmbedByKey(queueKey, () =>
+        runQueuedEmbedWithRetries({
+          runEmbed,
+          queueKey,
+          file_id,
+        }),
+      );
     } else {
       try {
         logger.info('[POMA/RAG] embed first attempt', { file_id });
         response = await runEmbed();
         logger.info('[POMA/RAG] embed first attempt succeeded', { file_id });
-      } catch (error) {
-        if (!isTooManyJobsError(error)) {
-          throw error;
+      } catch (firstError) {
+        if (!isRetryableEmbedError(firstError)) {
+          logger.warn('[POMA/RAG] embed first attempt failed (non-retryable), retrying once', {
+            userId,
+            queueKey,
+            file_id,
+            status: firstError?.response?.status,
+            body: firstError?.response?.data,
+          });
+
+          try {
+            response = await runEmbed();
+          } catch (secondError) {
+            if (!isRetryableEmbedError(secondError)) {
+              throw secondError;
+            }
+
+            serialEmbedKeys.add(queueKey);
+            logger.warn('[POMA/RAG] embed switched to serial queue after second direct failure', {
+              userId,
+              queueKey,
+              file_id,
+              status: secondError?.response?.status,
+              body: secondError?.response?.data,
+            });
+            response = await enqueueEmbedByKey(queueKey, () =>
+              runQueuedEmbedWithRetries({
+                runEmbed,
+                queueKey,
+                file_id,
+                initialError: secondError,
+              }),
+            );
+          }
+        } else {
+          serialEmbedKeys.add(queueKey);
+          logger.warn('[POMA/RAG] embed switched to serial queue due to retryable upstream limit', {
+            userId,
+            queueKey,
+            file_id,
+            status: firstError?.response?.status,
+            body: firstError?.response?.data,
+          });
+
+          response = await enqueueEmbedByKey(queueKey, () =>
+            runQueuedEmbedWithRetries({
+              runEmbed,
+              queueKey,
+              file_id,
+              initialError: firstError,
+            }),
+          );
         }
-
-        serialEmbedUsers.add(userId);
-        logger.warn('[POMA/RAG] embed rate-limited, retrying via queue (second /embed)', {
-          userId,
-          file_id,
-          status: error?.response?.status,
-          body: error?.response?.data,
-        });
-
-        response = await enqueueUserEmbed(userId, runEmbed);
       }
     }
 
-    const responseData = response.data;
+    const responseData = response?.data ?? {};
     logger.debug('Response from embedding file', responseData);
 
     if (responseData.known_type === false) {
-      throw new Error(`File embedding failed. The filetype ${file.mimetype} is not supported`);
+      throw toEmbedResponseError({
+        code: 'UNSUPPORTED_FILE_TYPE',
+        detail: `File embedding failed. The filetype ${file.mimetype} is not supported`,
+        message: `File embedding failed. The filetype ${file.mimetype} is not supported`,
+        retryable: false,
+      });
     }
 
     if (!responseData.status) {
-      throw new Error('File embedding failed.');
+      throw toEmbedResponseError(responseData, safeInt(response?.status) ?? 500);
     }
 
     return {
@@ -224,15 +440,22 @@ async function uploadVectors({ req, file, file_id, entity_id, storageMetadata })
       embedded: Boolean(responseData.known_type),
     };
   } catch (error) {
+    const uploadError = buildUploadError(error, { file_id });
     logAxiosError({
       error,
       message: 'Error uploading vectors',
     });
-    throw new Error(error.message || 'An error occurred during file upload.');
+    throw uploadError;
   }
+}
+
+function __resetEmbedStateForTests() {
+  embedQueueByKey.clear();
+  serialEmbedKeys.clear();
 }
 
 module.exports = {
   deleteVectors,
   uploadVectors,
+  __resetEmbedStateForTests,
 };
